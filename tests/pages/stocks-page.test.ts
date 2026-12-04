@@ -163,14 +163,14 @@ describe('StocksPage tile: the change is the hero', () => {
     return build({ quotes }).page.render(NOW).keys[0]!
   }
 
-  it('shows symbol and price small and dim on the top row, the signed change bold and centred', () => {
+  it('shows the symbol bright and the price dim on the top row, the signed change bold and centred', () => {
     const key = tile(3.41)
     expect(key.lines).toEqual(['AAA', '103.41', '+3.41%'])
-    expect(key.lineY).toEqual([6, 6, 22])
+    expect(key.lineY).toEqual([6, 6, 21])
     expect(key.lineAligns).toEqual(['left', 'right', 'center'])
     expect(key.lineWeights?.[2]).toBe('bold')
-    expect(key.lineColors).toEqual([theme.textDim, theme.textDim, theme.green])
-    expect((key.lineSizes?.[2] as number[])[0]).toBe(20)
+    expect(key.lineColors).toEqual([theme.text, theme.textDim, theme.green])
+    expect((key.lineSizes?.[2] as number[])[0]).toBe(22)
   })
 
   it('uses the real minus sign, and no sign for a move that rounds to zero', () => {

@@ -25,6 +25,9 @@ export const BELL_PULSE_MS = 2000
 export const CLOSE_SUMMARY_MS = 10 * 60_000
 /** How long line 1 announces a big move. */
 export const BIG_MOVE_STRIP_MS = 4000
+/** How long a tile shows that its price just changed. The spark's pulse
+ * (`SPARK_PULSE_DURATION_MS`) runs for the same second. */
+export const TICK_FLASH_MS = 1000
 /** The move, in percent, that earns a celebration. */
 export const BIG_MOVE_PCT = 2
 /** Two observations further apart than this are not one continuous watch. */
@@ -49,6 +52,12 @@ export interface BigMove {
   atMs: number
 }
 
+/** One price change the page saw happen: which way, and when. */
+export interface Tick {
+  kind: 'up' | 'down'
+  atMs: number
+}
+
 interface MoveTrack {
   day: string
   /** The last change percent seen in a continuous watch, or null before the
@@ -64,6 +73,12 @@ export interface Observation {
   quotes: ReadonlyMap<string, Quote>
   symbols: readonly string[]
   isStale: (symbol: string) => boolean
+  /**
+   * The quotes as the grid SHOWS them (`shownQuotes`), for the tick flash:
+   * the flash marks a change in the price on the tile, and in extended
+   * hours that is not the regular price. Absent, `quotes` is used.
+   */
+  shown?: ReadonlyMap<string, Quote>
 }
 
 /** The longest any event stays interesting, for pruning. */
@@ -79,6 +94,9 @@ export class StockMoments {
   private bellEvent: Bell | null = null
   private closeAtMs: number | null = null
   private bigMoves: BigMove[] = []
+  /** The last shown price per symbol, and the latest change of each. */
+  private lastPrices = new Map<string, number>()
+  private tickEvents = new Map<string, Tick>()
 
   /** The latest bell, while its banner or its after-effects still matter. */
   get bell(): Bell | null {
@@ -96,6 +114,14 @@ export class StockMoments {
     return this.bigMoves
   }
 
+  /**
+   * The symbols whose shown price changed within the last `TICK_FLASH_MS`,
+   * as of the last observation. At most one entry per symbol.
+   */
+  get recentTicks(): ReadonlyMap<string, Tick> {
+    return this.tickEvents
+  }
+
   observe(o: Observation): void {
     const { nowMs, state } = o
     if (!isFiniteNumber(nowMs)) return
@@ -104,6 +130,7 @@ export class StockMoments {
 
     this.observeBell(o, continuous)
     this.observeMoves(o, continuous)
+    this.observeTicks(o, continuous)
 
     this.lastMs = nowMs
     this.lastState = state
@@ -148,6 +175,37 @@ export class StockMoments {
     this.bellEvent = { kind, atMs: nowMs, labelMs }
     if (kind === 'close') this.closeAtMs = nowMs
     else this.closeAtMs = null
+  }
+
+  /**
+   * A tick is a price that differs from the one this page showed a moment
+   * ago. Same rule as the other moments: it needs a previous observation in
+   * one continuous watch, so the first quote after the page was hidden
+   * records a price and flashes nothing. A stale quote never ticks.
+   */
+  private observeTicks(o: Observation, continuous: boolean): void {
+    const { nowMs, symbols, isStale } = o
+    const shown = o.shown ?? o.quotes
+    const wanted = new Set(symbols)
+    for (const symbol of this.lastPrices.keys()) {
+      if (!wanted.has(symbol)) this.lastPrices.delete(symbol)
+    }
+    for (const [symbol, tick] of this.tickEvents) {
+      if (!wanted.has(symbol) || !(nowMs - tick.atMs < TICK_FLASH_MS) || nowMs < tick.atMs) {
+        this.tickEvents.delete(symbol)
+      }
+    }
+    for (const symbol of symbols) {
+      const price = shown.get(symbol)?.price
+      if (!isFiniteNumber(price) || isStale(symbol)) {
+        this.lastPrices.delete(symbol)
+        continue
+      }
+      const prev = this.lastPrices.get(symbol)
+      this.lastPrices.set(symbol, price)
+      if (!continuous || prev === undefined || prev === price) continue
+      this.tickEvents.set(symbol, { kind: price > prev ? 'up' : 'down', atMs: nowMs })
+    }
   }
 
   private observeMoves(o: Observation, continuous: boolean): void {

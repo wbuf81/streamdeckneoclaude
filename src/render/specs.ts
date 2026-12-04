@@ -176,6 +176,52 @@ export interface SparkSpec {
    * soft halo). Default `true`. Ignored by `'bar'`.
    */
   endDot?: boolean
+  /**
+   * `'line'` only: draws the series edge to edge, from the key's left edge
+   * to `right` px short of its right edge, with the line between `top` and
+   * the key's last rows and the area filled down to the bottom edge. The
+   * key's text keeps its own rows above `top`; nothing overlaps. Ignored
+   * with `slice` or `fullHeight`. Absent, the spark keeps its padded band,
+   * exactly as before this field existed.
+   */
+  bleed?: SparkBleed
+  /**
+   * `'line'` only: a one-shot ring that expands from the endpoint dot and
+   * fades, for 1 s — "this price just changed". The dot's core is white
+   * while it runs. Same clock rules as `OneShotSpec`: both clocks are unix
+   * milliseconds from the page's `nowMs`, and a pulse that is not running
+   * drops out of the hash and draws nothing.
+   */
+  pulse?: { startedAtMs: number; nowMs: number }
+}
+
+export interface SparkBleed {
+  /** The highest row the line may reach, in key px. Clamped to 0..80. */
+  top: number
+  /** Px left free at the right edge, for a `rail`. Default 5. Clamped to 0..40. */
+  right?: number
+}
+
+/**
+ * A thin vertical gauge on the key's right edge: `lo` at the bottom, `hi` at
+ * the top, red to green, with a white tick at `value`. The stocks tile uses
+ * it for where the price sits in the day's range. A value outside `lo..hi`
+ * clamps; `lo >= hi` puts the tick at the centre.
+ */
+export interface RailSpec {
+  lo: number
+  hi: number
+  value: number
+}
+
+/**
+ * A small pill in the key's bottom-left corner, on its own dark plate so the
+ * chart under it cannot show through: `HI`, `LO`, `52W HI`. At most 8
+ * characters draw.
+ */
+export interface BadgeSpec {
+  text: string
+  color: Rgb
 }
 
 /**
@@ -480,6 +526,10 @@ export interface KeySpec {
   fx?: FxSpec
   /** A horizontal range gauge. See `RangeSpec`. */
   range?: RangeSpec
+  /** A vertical gauge on the right edge. See `RailSpec`. */
+  rail?: RailSpec
+  /** A pill in the bottom-left corner. See `BadgeSpec`. */
+  badge?: BadgeSpec
   /** A drawn glyph. See `IconSpec`. */
   icon?: IconSpec
   /** A pixel-art mascot. See `MascotSpec`. */

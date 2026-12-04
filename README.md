@@ -96,10 +96,19 @@ empty grid.
 ![Stocks page](docs/images/page-stocks.png)
 
 Eight watchlist symbols, set in `config.json`. Each tile carries the price,
-the day's change, and an
-intraday sparkline. The heat wash is relative to the day's own spread, so a
+the day's change, and the day's chart, drawn edge to edge under the numbers.
+The heat wash is relative to the day's own spread, so a
 flat day does not paint eight identical tiles. The strip scrolls a ticker
 tape and names the market state.
+
+A tile also shows three small things, each only when it is true:
+
+- **Tick flash.** When a poll changes the price, the price digits take the
+  direction's colour and the chart's end dot pulses, for one second.
+- **Range rail.** A thin bar on the right edge marks where the price sits
+  between the day's low (bottom) and high (top).
+- **Badge.** `HI` or `LO` while the price is at the day's high or low, and
+  `52W HI` or `52W LO` at a 52-week one. Only while the regular session trades.
 
 In pre-market and after-hours, a symbol that has traded in that session shows
 that price and its move against the last regular close. The tile says `PRE`

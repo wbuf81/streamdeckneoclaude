@@ -31,6 +31,9 @@ export const ONE_SHOT_DURATION_MS: Readonly<Record<OneShotVariant, number>> = {
   hearts: 1500,
 }
 
+/** How long a spark's endpoint pulse runs, in ms. */
+export const SPARK_PULSE_DURATION_MS = 1000
+
 /** How long a line or banner scale-pop runs, in ms. */
 export const LINE_POP_DURATION_MS = 1000
 
@@ -120,7 +123,7 @@ function canonicalEdges(spec: EdgeProgressSpec): EdgeProgressSpec | undefined {
 /**
  * The form of a key spec that both `keyHash` and `renderKey` read.
  *
- * - Every one-shot (`effects`, `linePop`) that is not running is removed;
+ * - Every one-shot (`effects`, `linePop`, `spark.pulse`) that is not running is removed;
  *   a running one is rebased to `startedAtMs: 0, nowMs: <elapsed>`, with
  *   the elapsed time quantised to `ONE_SHOT_QUANTUM_MS`.
  * - `mascot.nowMs` and `icon.nowMs` are quantised to 100 ms.
@@ -140,6 +143,13 @@ export function canonicalKeySpec(spec: KeySpec): KeySpec {
     const elapsed = pop ? oneShotElapsed(pop.startedAtMs, pop.nowMs, LINE_POP_DURATION_MS) : null
     if (elapsed === null || !pop) delete out.linePop
     else out.linePop = { line: pop.line, startedAtMs: 0, nowMs: elapsed }
+  }
+  if (out.spark && out.spark.pulse !== undefined) {
+    // Same rule as `linePop`: a pulse that is not running leaves the spec,
+    // so an idle tile hashes the same on every frame.
+    const { pulse, ...rest } = out.spark
+    const elapsed = pulse ? oneShotElapsed(pulse.startedAtMs, pulse.nowMs, SPARK_PULSE_DURATION_MS) : null
+    out.spark = elapsed === null ? rest : { ...rest, pulse: { startedAtMs: 0, nowMs: elapsed } }
   }
   if (out.mascot) {
     out.mascot = { ...out.mascot, nowMs: quantise(finite(out.mascot.nowMs, 0), MASCOT_QUANTUM_MS) }

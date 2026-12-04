@@ -11,7 +11,7 @@ import {
 } from './stocks-format.js'
 import { snapTape, LIVE_PACE, CRAWL_PACE } from './stocks-tape.js'
 import {
-  StockMoments, BELL_BANNER_MS, BELL_PULSE_MS, BIG_MOVE_STRIP_MS, CLOSE_SUMMARY_MS,
+  StockMoments, BELL_BANNER_MS, BELL_PULSE_MS, BIG_MOVE_STRIP_MS, CLOSE_SUMMARY_MS, TICK_FLASH_MS,
 } from './stocks-moments.js'
 
 export { trendOf } from './stocks-format.js'
@@ -34,9 +34,51 @@ const STRIP_CHARS = 30
  */
 const SPARK_MIN_HALF_RANGE = 0.01
 /** The hero change's candidate sizes, largest first. `−12.34%` is 7
- * characters: 84 px at 20 px bold, past the 81 px usable width, so it
- * steps down rather than clipping. */
-const HERO_SIZES = [20, 19, 17, 15, 13]
+ * characters, past the 81 px usable width at the larger sizes, so it steps
+ * down rather than clipping. */
+const HERO_SIZES = [22, 20, 19, 17, 15, 13]
+/** The highest row the tile's chart line may reach. The hero ends above it. */
+const TILE_CHART_TOP = 51
+/** The same, when the session caption sits between the hero and the chart. */
+const TILE_CHART_TOP_WITH_LABEL = 54
+/** Px the chart leaves free on the right for the range rail. */
+const TILE_RAIL_GUTTER = 12
+/**
+ * How close to the day's high or low the price must be to earn a badge, as
+ * a fraction of the price: 0.05 percent. Yahoo's day high includes the
+ * current price, so at a new high the two are equal; the tolerance only
+ * stops the badge flickering on the last cent.
+ */
+const BADGE_TOLERANCE = 0.0005
+/** A day range needs this many five-minute bars before its ends mean
+ * anything. In the first minutes every tick is a new high or a new low. */
+const BADGE_MIN_BARS = 6
+
+/**
+ * The badge a tile has earned, or null. ONE function, so a later caller
+ * cannot disagree with the tile about what counts as a high.
+ *
+ * Only while the regular session trades, on a fresh regular quote: the
+ * day's range is a regular-session fact, and a stale or extended price
+ * sitting "at the high" is not news. The 52-week ends outrank the day's.
+ */
+export function tileBadge(
+  quote: ShownQuote | undefined, marketState: MarketState, stale: boolean,
+): { text: string; color: Rgb } | null {
+  if (!quote || marketState !== 'open' || stale || quote.shownSession) return null
+  const price = quote.price
+  if (!isFiniteNumber(price) || price <= 0) return null
+  const tol = price * BADGE_TOLERANCE
+  const atOrAbove = (level: number | null): boolean => isFiniteNumber(level) && price >= level - tol
+  const atOrBelow = (level: number | null): boolean => isFiniteNumber(level) && price <= level + tol
+  if (atOrAbove(quote.week52High)) return { text: '52W HI', color: theme.amber }
+  if (atOrBelow(quote.week52Low)) return { text: '52W LO', color: theme.red }
+  if (quote.spark.length < BADGE_MIN_BARS) return null
+  if (!isFiniteNumber(quote.dayHigh) || !isFiniteNumber(quote.dayLow) || !(quote.dayHigh > quote.dayLow)) return null
+  if (atOrAbove(quote.dayHigh)) return { text: 'HI', color: theme.green }
+  if (atOrBelow(quote.dayLow)) return { text: 'LO', color: theme.red }
+  return null
+}
 /** Candidates for the detail view's hero lines. */
 const DETAIL_SYMBOL_SIZES = [20, 17, 15, 13]
 const DETAIL_NUMBER_SIZES = [15, 13, 11]
@@ -411,6 +453,7 @@ export class StocksPage implements Page {
     const symbols = this.source.getSymbols()
     const marketState = this.source.getMarketState()
 
+    const shown = shownQuotes(quotes, marketState, ms)
     this.stampPending(ms)
     this.moments.observe({
       nowMs: ms,
@@ -419,12 +462,13 @@ export class StocksPage implements Page {
       quotes,
       symbols,
       isStale: (s) => this.source.isSymbolStale(s),
+      shown,
     })
     this.lastRenderMs = ms
 
     const quote = this.activeQuote(quotes)
     if (quote) return this.detailFrame(this.selected!, quote, now, marketState, ms)
-    return this.gridFrame(shownQuotes(quotes, marketState, ms), quotes, symbols, marketState, ms)
+    return this.gridFrame(shown, quotes, symbols, marketState, ms)
   }
 
   /** Gives every press recorded since the last render this render's clock,
@@ -508,11 +552,17 @@ export class StocksPage implements Page {
       kind: 'gauge',
       lines: [symbol, formatShortPrice(quote?.price), formatSignedPct(cp)],
       lineSizes: [11, 11, HERO_SIZES],
-      lineY: [6, 6, 22],
+      lineY: [6, 6, 21],
       lineAligns: ['left', 'right', 'center'],
       lineWeights: ['bold', undefined, 'bold'],
-      lineColors: [theme.textDim, theme.textDim, color],
+      lineColors: [theme.text, theme.textDim, color],
     }
+    // The price just changed: its digits take the direction's colour for a
+    // second, and the chart's end dot pulses (below). Only the digits and
+    // the dot — never the whole key.
+    const tick = this.moments.recentTicks.get(symbol)
+    const ticking = tick !== undefined && ms >= tick.atMs && ms - tick.atMs < TICK_FLASH_MS
+    if (ticking) key.lineColors![1] = tick.kind === 'up' ? theme.green : theme.red
     // An extended-hours price says so on its own tile. A symbol with no
     // trade this session keeps its regular numbers and no caption, so the
     // two never look alike.
@@ -528,10 +578,27 @@ export class StocksPage implements Page {
     const wash = heatWash(cp, marketState)
     if (wash) key.bg = wash
 
+    const stale = this.source.isSymbolStale(symbol)
+    // Where the price sits in the day's range. A regular-session fact, so
+    // an extended-hours price, which can sit outside that range, has none.
+    const lo = quote?.dayLow
+    const hi = quote?.dayHigh
+    const railed = !session && isFiniteNumber(lo) && isFiniteNumber(hi) && hi > lo && isFiniteNumber(quote?.price)
+    if (railed) key.rail = { lo, hi, value: quote.price! }
+    const badge = tileBadge(quote, marketState, stale)
+    if (badge) key.badge = badge
+
     const values = downsample(quote?.spark ?? [], TILE_SPARK_POINTS)
     if (values.length >= 2) {
       const prev = quote?.previousClose
-      key.spark = { values, color, style: 'line' }
+      key.spark = {
+        values, color, style: 'line',
+        bleed: {
+          top: session ? TILE_CHART_TOP_WITH_LABEL : TILE_CHART_TOP,
+          ...(railed ? { right: TILE_RAIL_GUTTER } : {}),
+        },
+      }
+      if (ticking) key.spark.pulse = { startedAtMs: tick.atMs, nowMs: ms }
       if (isFiniteNumber(prev) && prev > 0) {
         key.spark.baseline = prev
         key.spark.minHalfRange = prev * SPARK_MIN_HALF_RANGE
@@ -553,7 +620,7 @@ export class StocksPage implements Page {
     }
     if (effects.length > 0) key.effects = effects
 
-    if (this.source.isSymbolStale(symbol) || unknown) key.dim = true
+    if (stale || unknown) key.dim = true
     return key
   }
 
@@ -966,6 +1033,9 @@ export class StocksPage implements Page {
     const bell = this.moments.bell
     if (bell && ms - bell.atMs < BELL_BANNER_MS) return true
     if (this.moments.recentMoves.some((m) => ms - m.atMs < BURST_MS)) return true
+    for (const tick of this.moments.recentTicks.values()) {
+      if (ms - tick.atMs < TICK_FLASH_MS) return true
+    }
     if (this.heartsAtMs !== null && ms - this.heartsAtMs < HEARTS_MS) return true
     return false
   }

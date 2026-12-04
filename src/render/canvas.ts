@@ -1,7 +1,7 @@
 import { createCanvas, type Canvas, type SKRSContext2D, type Image } from '@napi-rs/canvas'
 import type { KeySpec, StripSpec, Rgb, BarSpec, SparkSpec, ImageCrop, IdleSpec, FxSpec, TapeSpec, TapeSegment } from './specs.js'
 import { theme } from './theme.js'
-import { canonicalKeySpec, canonicalStripSpec, linePopScale } from './motion.js'
+import { canonicalKeySpec, canonicalStripSpec, linePopScale, SPARK_PULSE_DURATION_MS } from './motion.js'
 import { drawEffects, drawEdgeProgress, drawIcon, drawRange, effectsShakePx } from './overlays.js'
 import { drawMascot, drawStripSprite } from './mascots.js'
 import {
@@ -258,7 +258,25 @@ function sanitizeKeySpec(spec: KeySpec): KeySpec {
     const sp = { ...out.spark }
     if (sp.baseline !== undefined && !Number.isFinite(sp.baseline)) delete sp.baseline
     if (sp.minHalfRange !== undefined && !Number.isFinite(sp.minHalfRange)) delete sp.minHalfRange
+    if (sp.bleed) {
+      sp.bleed = {
+        top: Math.max(0, Math.min(80, finiteOr(sp.bleed.top, SPARK_Y))),
+        right: Math.max(0, Math.min(40, finiteOr(sp.bleed.right ?? SPARK_BLEED_RIGHT, SPARK_BLEED_RIGHT))),
+      }
+    }
     out.spark = sp
+  }
+  if (out.rail) {
+    // The tick's position comes from these; a non-finite one must never
+    // reach a coordinate.
+    out.rail = {
+      lo: finiteOr(out.rail.lo, 0),
+      hi: finiteOr(out.rail.hi, 0),
+      value: finiteOr(out.rail.value, 0),
+    }
+  }
+  if (out.badge) {
+    out.badge = { text: String(out.badge.text ?? '').slice(0, BADGE_MAX_CHARS), color: out.badge.color }
   }
   if (out.range) {
     out.range = {
@@ -427,6 +445,38 @@ const SPARK_BASELINE_ALPHA = 0.28
  * never cut by the band edge. */
 const SPARK_LINE_INSET = 3
 
+/** The `bleed` style: a heavier line over a stronger fill that runs to the
+ * key's bottom edge. From the approved mockup of 2026-12-04. */
+const SPARK_BLEED_LINE_WIDTH = 2
+const SPARK_BLEED_AREA_ALPHA = 0.55
+const SPARK_BLEED_AREA_END_ALPHA = 0.12
+/** The lowest row the bleed line reaches; the fill continues to the edge. */
+const SPARK_BLEED_BOTTOM = 91
+/** Px left free at the right edge, so the end dot's halo is whole. */
+const SPARK_BLEED_RIGHT = 5
+/** The endpoint pulse: the ring grows from the first radius to the second. */
+const SPARK_PULSE_R0 = 4
+const SPARK_PULSE_R1 = 9
+const SPARK_PULSE_ALPHA = 0.8
+/** The dot's core stays white for this share of the pulse. */
+const SPARK_PULSE_CORE_SHARE = 0.6
+
+/** The rail: a 3 px track near the right edge with a tick across it. */
+const RAIL_X = 90
+const RAIL_W = 3
+const RAIL_Y0 = 48
+const RAIL_Y1 = 90
+const RAIL_TICK_W = 9
+const RAIL_TICK_H = 2
+const RAIL_ALPHA = 0.9
+
+/** The badge: a 12 px pill in the bottom-left corner, 9 px bold text. */
+const BADGE_X = 6
+const BADGE_Y = 80
+const BADGE_H = 12
+const BADGE_FONT = 9
+const BADGE_MAX_CHARS = 8
+
 /**
  * Draws one series, as bars (the default) or as a line (`style: 'line'`),
  * filling the width from `BORDER + PAD` to `KEY_SIZE - PAD`. The vertical
@@ -467,6 +517,11 @@ function drawSpark(ctx: SKRSContext2D, spark: SparkSpec, dim: boolean): void {
   const range = hi - lo
   const fracOf = (v: number): number => (range === 0 ? 0.5 : (v - lo) / range)
   const hasBase = typeof spark.baseline === 'number' && Number.isFinite(spark.baseline)
+
+  if (spark.style === 'line' && spark.bleed && !slice && !fullHeight) {
+    drawSparkBleed(ctx, spark, dim, fracOf, hasBase)
+    return
+  }
 
   if (spark.style === 'line') {
     drawSparkLine(ctx, spark, dim, {
@@ -596,15 +651,145 @@ function drawSparkLine(
       const ey = Y(values[n - 1]!)
       ctx.restore()
       ctx.save()
-      ctx.fillStyle = cssAlpha(color, SPARK_HALO_ALPHA, dim)
-      ctx.beginPath()
-      ctx.arc(ex, ey, SPARK_HALO_R, 0, Math.PI * 2)
-      ctx.fill()
-      ctx.fillStyle = css(color, dim)
-      ctx.beginPath()
-      ctx.arc(ex, ey, SPARK_DOT_R, 0, Math.PI * 2)
-      ctx.fill()
+      drawSparkEnd(ctx, spark, ex, ey, dim)
     }
+  } finally {
+    ctx.restore()
+  }
+}
+
+/**
+ * The endpoint: a soft halo, the dot, and — while `pulse` runs — a ring
+ * that grows and fades with a white core. ONE function for both line
+ * styles, so the padded spark and the bleed spark cannot drift apart.
+ */
+function drawSparkEnd(ctx: SKRSContext2D, spark: SparkSpec, ex: number, ey: number, dim: boolean): void {
+  const { color, pulse } = spark
+  // The canonical spec already dropped a pulse that is not running and
+  // rebased a running one to its elapsed time.
+  const elapsed = pulse ? pulse.nowMs - pulse.startedAtMs : -1
+  const running = Number.isFinite(elapsed) && elapsed >= 0 && elapsed < SPARK_PULSE_DURATION_MS
+  const t = running ? elapsed / SPARK_PULSE_DURATION_MS : 0
+
+  ctx.fillStyle = cssAlpha(color, SPARK_HALO_ALPHA, dim)
+  ctx.beginPath()
+  ctx.arc(ex, ey, SPARK_HALO_R, 0, Math.PI * 2)
+  ctx.fill()
+  if (running) {
+    ctx.strokeStyle = cssAlpha(color, SPARK_PULSE_ALPHA * (1 - t), dim)
+    ctx.lineWidth = 1.2
+    ctx.beginPath()
+    ctx.arc(ex, ey, SPARK_PULSE_R0 + (SPARK_PULSE_R1 - SPARK_PULSE_R0) * t, 0, Math.PI * 2)
+    ctx.stroke()
+  }
+  ctx.fillStyle = running && t < SPARK_PULSE_CORE_SHARE ? css(theme.white, dim) : css(color, dim)
+  ctx.beginPath()
+  ctx.arc(ex, ey, SPARK_DOT_R, 0, Math.PI * 2)
+  ctx.fill()
+}
+
+/**
+ * The `bleed` line style: the series from the key's left edge to `right` px
+ * short of its right edge, the line between `top` and `SPARK_BLEED_BOTTOM`,
+ * and the area filled down to the key's bottom edge. The scale is the same
+ * `sparkScale` the padded style uses.
+ */
+function drawSparkBleed(
+  ctx: SKRSContext2D, spark: SparkSpec, dim: boolean,
+  fracOf: (v: number) => number, hasBase: boolean,
+): void {
+  const { values, color } = spark
+  const n = values.length
+  const top = spark.bleed!.top
+  const x1 = KEY_SIZE - (spark.bleed!.right ?? SPARK_BLEED_RIGHT)
+  const bottom = Math.max(top + 4, SPARK_BLEED_BOTTOM)
+  const Y = (v: number): number => bottom - fracOf(v) * (bottom - top)
+  const X = (k: number): number => (k / (n - 1)) * x1
+
+  ctx.save()
+  try {
+    ctx.beginPath()
+    ctx.rect(0, 0, x1, KEY_SIZE)
+    ctx.clip()
+
+    const grad = ctx.createLinearGradient(0, top, 0, KEY_SIZE)
+    grad.addColorStop(0, cssAlpha(color, SPARK_BLEED_AREA_ALPHA, dim))
+    grad.addColorStop(1, cssAlpha(color, SPARK_BLEED_AREA_END_ALPHA, dim))
+    ctx.beginPath()
+    ctx.moveTo(X(0), Y(values[0]!))
+    for (let k = 1; k < n; k++) ctx.lineTo(X(k), Y(values[k]!))
+    ctx.lineTo(x1, KEY_SIZE)
+    ctx.lineTo(0, KEY_SIZE)
+    ctx.closePath()
+    ctx.fillStyle = grad
+    ctx.fill()
+
+    if (hasBase) drawSparkBaseline(ctx, 0, x1, Y(spark.baseline!), 0)
+
+    ctx.beginPath()
+    ctx.moveTo(X(0), Y(values[0]!))
+    for (let k = 1; k < n; k++) ctx.lineTo(X(k), Y(values[k]!))
+    ctx.strokeStyle = css(color, dim)
+    ctx.lineWidth = SPARK_BLEED_LINE_WIDTH
+    ctx.lineJoin = 'round'
+    ctx.lineCap = 'round'
+    ctx.stroke()
+  } finally {
+    ctx.restore()
+  }
+
+  if (spark.endDot !== false) {
+    // Outside the clip, so the halo and a running pulse are whole.
+    ctx.save()
+    try {
+      drawSparkEnd(ctx, spark, Math.min(X(n - 1), x1 - SPARK_DOT_R - 0.5), Y(values[n - 1]!), dim)
+    } finally {
+      ctx.restore()
+    }
+  }
+}
+
+/** The vertical gauge on the right edge. See `RailSpec`. */
+function drawRail(ctx: SKRSContext2D, rail: { lo: number; hi: number; value: number }, dim: boolean): void {
+  const span = rail.hi - rail.lo
+  const frac = span > 0 ? clamp01((rail.value - rail.lo) / span) : 0.5
+  ctx.save()
+  try {
+    const grad = ctx.createLinearGradient(0, RAIL_Y1, 0, RAIL_Y0)
+    grad.addColorStop(0, cssAlpha(theme.red, RAIL_ALPHA, dim))
+    grad.addColorStop(1, cssAlpha(theme.green, RAIL_ALPHA, dim))
+    ctx.fillStyle = grad
+    ctx.fillRect(RAIL_X, RAIL_Y0, RAIL_W, RAIL_Y1 - RAIL_Y0)
+    const y = Math.round(RAIL_Y1 - frac * (RAIL_Y1 - RAIL_Y0))
+    ctx.fillStyle = css(theme.white, dim)
+    ctx.fillRect(RAIL_X - (RAIL_TICK_W - RAIL_W) / 2, y - RAIL_TICK_H / 2, RAIL_TICK_W, RAIL_TICK_H)
+  } finally {
+    ctx.restore()
+  }
+}
+
+/** The corner pill. See `BadgeSpec`. */
+function drawBadge(ctx: SKRSContext2D, badge: { text: string; color: Rgb }, dim: boolean): void {
+  if (!badge.text) return
+  ctx.save()
+  try {
+    ctx.font = lineFont(BADGE_FONT, true)
+    ctx.textAlign = 'left'
+    ctx.textBaseline = 'top'
+    const w = Math.ceil(ctx.measureText(badge.text).width) + 6
+    // An opaque plate first: the chart under the pill must not show through.
+    const plate: Rgb = [
+      Math.round(theme.bg[0] + (badge.color[0] - theme.bg[0]) * 0.3),
+      Math.round(theme.bg[1] + (badge.color[1] - theme.bg[1]) * 0.3),
+      Math.round(theme.bg[2] + (badge.color[2] - theme.bg[2]) * 0.3),
+    ]
+    ctx.fillStyle = css(plate, dim)
+    ctx.fillRect(BADGE_X, BADGE_Y, w, BADGE_H)
+    ctx.strokeStyle = css(badge.color, dim)
+    ctx.lineWidth = 1
+    ctx.strokeRect(BADGE_X + 0.5, BADGE_Y + 0.5, w - 1, BADGE_H - 1)
+    ctx.fillStyle = css(badge.color, dim)
+    ctx.fillText(badge.text, BADGE_X + 3, BADGE_Y + 2)
   } finally {
     ctx.restore()
   }
@@ -2183,6 +2368,8 @@ export function renderKey(rawSpec: KeySpec): Buffer {
   }
 
   if (spec.range) drawRange(ctx, spec.range, dim)
+  if (spec.rail) drawRail(ctx, spec.rail, dim)
+  if (spec.badge) drawBadge(ctx, spec.badge, dim)
 
   ctx.restore()
 
