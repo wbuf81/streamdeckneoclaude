@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { createCanvas, loadImage, type Image } from '@napi-rs/canvas'
 import { log } from '../log.js'
+import { withTimeout } from '../net.js'
 import type { League, TeamConfig, TeamPair } from '../config.js'
 import { theme } from '../render/theme.js'
 import { dominantColor } from '../render/canvas.js'
@@ -556,14 +557,19 @@ export class FootballSource extends EventEmitter {
    * not an incidental map iteration order. */
   private readonly teamOrder: readonly [Team, Team]
 
+  /** Always the deadline-wrapped fetch (`src/net.ts`). No call site can reach
+   * the network without it, because the unwrapped function is never kept. */
+  private fetchFn: FetchLike
+
   constructor(
     teams: TeamPair,
-    private fetchFn: FetchLike = fetch as unknown as FetchLike,
+    fetchFn: FetchLike = fetch as unknown as FetchLike,
     private readonly now: () => number = () => Math.floor(Date.now() / 1000),
     private readonly loadImageFn: (b: Buffer) => Promise<Image> = loadImage,
     private readonly compositeLogoFn: (raw: Image, loadImageFn: (b: Buffer) => Promise<Image>) => Promise<Image> = compositeLogo,
   ) {
     super()
+    this.fetchFn = withTimeout(fetchFn)
     this.teamConfigs = new Map(teams.map((t) => [t.id, t]))
     this.teamOrder = [teams[0].id, teams[1].id]
   }
@@ -587,7 +593,7 @@ export class FootballSource extends EventEmitter {
 
   /** Test helper. Swaps the fetch implementation mid-test. */
   setFetchForTest(f: FetchLike): void {
-    this.fetchFn = f
+    this.fetchFn = withTimeout(f)
   }
 
   /** The team's full known schedule, oldest game first, unknown-kickoff

@@ -17,7 +17,7 @@ round buttons (8 = previous, 9 = next, wrapping both ways). The registration ord
 | **Claude** | 3 session keys + dedicated animated crab + 4 usage gauges; press focuses that terminal | live |
 | **Codex** | 3 active task keys + identity/count + account limit, plan, tokens, and reset gauges | live |
 | **Spotify** | album art spanning keys 0,1,2,4,5,6; play/pause glyph on key 3 and next on key 7, with every key except 7 also toggling playback; glyph-rain cyberpunk idle animation when nothing plays | live |
-| **Stocks** | 8 tickers with price, daily change, sparkline, red/green. Press a ticker for a detail view across all 8 keys, BACK on key 7 | live |
+| **Stocks** | 8 tickers with price, daily change, sparkline, red/green. In pre-market and after-hours a tile shows that session's price and move, captioned `PRE` or `AFTER`. Press a ticker for a detail view across all 8 keys, BACK on key 7 | live |
 | **Weather** | 7 day tiles with colour emoji + temps + rain chance, wind tile | live |
 | **Football** | 2 team rows: crest + record on keys 0 and 4, next 3 games each; per-row button colours; schedule tape on the strip | live |
 | **System** | CPU spark, memory pressure, disk, network rates, battery, load, top process by CPU and by memory | live |

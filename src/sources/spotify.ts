@@ -7,6 +7,7 @@ import { contrastAccent, sampleCover } from './spotify-palette.js'
 import type { Rgb } from '../render/specs.js'
 import { paths } from '../paths.js'
 import { log } from '../log.js'
+import { withTimeout } from '../net.js'
 import { TokenStore, refreshTokens, type Tokens } from './spotify-auth.js'
 
 const API = 'https://api.spotify.com/v1'
@@ -170,10 +171,14 @@ export class SpotifySource extends EventEmitter {
    * earliest time (in `now()` seconds) a retry is allowed. */
   private artRetryAt = new Map<string, number>()
 
+  /** Always the deadline-wrapped fetch (`src/net.ts`). No call site can reach
+   * the network without it, because the unwrapped function is never kept. */
+  private fetchFn: FetchLike
+
   constructor(
     private readonly clientId: string,
     private readonly store: Store = new TokenStore(),
-    private fetchFn: FetchLike = fetch as unknown as FetchLike,
+    fetchFn: FetchLike = fetch as unknown as FetchLike,
     private readonly now: () => number = () => Math.floor(Date.now() / 1000),
     /** Injected so a test can decode without a real image. */
     private readonly loadImageFn: (b: Buffer) => Promise<Image> = loadImage,
@@ -182,11 +187,12 @@ export class SpotifySource extends EventEmitter {
     private readonly artDir: string = paths.artDir,
   ) {
     super()
+    this.fetchFn = withTimeout(fetchFn)
   }
 
   /** Test helper. Swaps the fetch implementation mid-test. */
   setFetchForTest(f: FetchLike): void {
-    this.fetchFn = f
+    this.fetchFn = withTimeout(f)
   }
 
   static nextRepeat(mode: RepeatMode): RepeatMode {

@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events'
 import { log } from '../log.js'
+import { withTimeout } from '../net.js'
 
 /* The ZIP code used to be a constant here, set to the author's own. It is
  * configuration now (`weather.zip` in `config.json`) and arrives through the
@@ -405,17 +406,22 @@ export class WeatherSource extends EventEmitter {
   private inFlight: Promise<void> | null = null
   private lastKey = ''
 
+  /** Always the deadline-wrapped fetch (`src/net.ts`). No call site can reach
+   * the network without it, because the unwrapped function is never kept. */
+  private fetchFn: FetchLike
+
   constructor(
     private readonly zip: string,
-    private fetchFn: FetchLike = fetch as unknown as FetchLike,
+    fetchFn: FetchLike = fetch as unknown as FetchLike,
     private readonly now: () => number = () => Math.floor(Date.now() / 1000),
   ) {
     super()
+    this.fetchFn = withTimeout(fetchFn)
   }
 
   /** Test helper. Swaps the fetch implementation mid-test. */
   setFetchForTest(f: FetchLike): void {
-    this.fetchFn = f
+    this.fetchFn = withTimeout(f)
   }
 
   /**

@@ -393,6 +393,33 @@ Send `User-Agent: Mozilla/5.0` or it can be rejected.
 - **`SPCX` is a real ticker**: `Space Exploration Technologies Corp.` on NasdaqGS.
 - The eight symbols: `TSLA MSFT NVDA NOW SOFI HIMS SPCX AMZN`.
 
+### Extended hours: `includePrePost=true`, measured 2026-12-04
+
+Precondition for every number here: measured at **12:57 PM EST with the market OPEN**, on
+`ANT` and `MSFT`, each fetched with and without the flag within the same second.
+
+- Every `meta` field is the same with the flag. Only the live price and volume moved.
+- The series grows from 46 points (from 9:30 AM) to about 112 (from 4:00 AM). The last
+  point carries the live timestamp, not a five-minute multiple.
+- `meta.tradingPeriods` changes shape. Without the flag it is `[[regular]]`. With the flag
+  it is `{ pre: [[w]], regular: [[w]], post: [[w]] }`. The parser accepts both.
+- `result[0].timestamp` runs parallel to `indicators.quote[0].close`, `null` holes included.
+- **Not measured: the response in the pre-market or after-hours state.** Nobody has seen
+  which bars Yahoo sends then, or what `regularMarketPrice` holds before the open. So
+  `parseSeries` classifies each bar by its own timestamp against `tradingPeriods`, and the
+  page shows an extended price only when the bar is from the current session and from today.
+  If those bars do not arrive, the board shows the regular quote, as it did before.
+  Measure this in each state before changing that logic.
+- The real capture is `tests/fixtures/stocks/msft-1d-5m-prepost-open.json`.
+
+### Request deadline, measured 2026-12-04
+
+With a fetch that never answers and no deadline, `StockSource` made 2 requests in a
+simulated hour, held 0 quotes, and did not recover when the page was left and shown
+again. One hung symbol also discarded the good answer for the other. Every source now
+wraps its fetch in `withTimeout` (`src/net.ts`): 10 seconds for a read, 30 seconds for
+the Spotify token request.
+
 ### Task 25: the detail view's `meta` fields, verified on TSLA
 
 Probed live from the same chart endpoint. These feed `Quote.dayHigh`,

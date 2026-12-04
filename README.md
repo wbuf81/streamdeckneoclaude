@@ -101,6 +101,10 @@ intraday sparkline. The heat wash is relative to the day's own spread, so a
 flat day does not paint eight identical tiles. The strip scrolls a ticker
 tape and names the market state.
 
+In pre-market and after-hours, a symbol that has traded in that session shows
+that price and its move against the last regular close. The tile says `PRE`
+or `AFTER`, so it never looks like the day's own change.
+
 Press a symbol for the detail view:
 
 ![Stocks detail](docs/images/page-stocks-detail.png)

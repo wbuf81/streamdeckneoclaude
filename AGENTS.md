@@ -23,6 +23,9 @@ To diagnose a live complaint ("it stopped working"), start with `docs/DEPLOYMENT
   home directory.
 - Never read, print, replace, or commit `~/.local/state/deckd/spotify.json`.
 - Never print OAuth tokens, full Codex prompts, or unrelated Claude settings.
+- Give every network request a deadline. A source wraps the fetch it is given in
+  `withTimeout` (`src/net.ts`) and keeps only the wrapped function. A request with no
+  deadline stops its poll loop for good when it hangs.
 - Use `log.once` for repeating failures and clear its key after recovery.
 - A quiet log is not a healthy log. A stuck `log.once` key suppresses every repeat, so read
   silence as "no NEW failure kind", never as "no failure". Log state transitions, not just

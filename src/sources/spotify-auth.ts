@@ -6,7 +6,10 @@ import { execFile } from 'node:child_process'
 import type { AddressInfo } from 'node:net'
 import { paths } from '../paths.js'
 import { log } from '../log.js'
+import { withTimeout } from '../net.js'
 
+/** The deadline for one token request. See `postForm`. */
+const TOKEN_TIMEOUT_MS = 30_000
 export const AUTH_PORT = 8888
 /** Spotify allows plain HTTP only on a loopback IP. It rejects `localhost`. */
 export const REDIRECT_URI = `http://127.0.0.1:${AUTH_PORT}/callback`
@@ -121,7 +124,15 @@ async function postForm(
   body: URLSearchParams,
   fetchImpl: typeof fetch = fetch,
 ): Promise<Record<string, unknown>> {
-  const res = await fetchImpl(TOKEN_URL, {
+  // The deadline from `src/net.ts`. A token refresh runs inside the Spotify
+  // poll loop, so a refresh that never settles would stop that loop. The
+  // limit is longer here than for a read: Spotify rotates the refresh token,
+  // so abandoning a slow reply that did succeed would lose the new token.
+  const timed = withTimeout(
+    (url: string, init?: Record<string, unknown>) => fetchImpl(url, init as RequestInit),
+    TOKEN_TIMEOUT_MS,
+  )
+  const res = await timed(TOKEN_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body,

@@ -7,7 +7,7 @@ import type { MarketBoundary, MarketState, Quote, StockStatus, YearlyState } fro
 import { downsample, YEARLY_REFRESH_SECONDS } from '../sources/stocks.js'
 import {
   type Trend, trendOf, trendColor, isFiniteNumber, formatPrice, formatShortPrice, formatSignedPct,
-  formatChangeValue, formatVolume, rangePercent, formatCountdown, scaleRgb,
+  formatChangeValue, formatVolume, rangePercent, formatCountdown, scaleRgb, easternDayKey,
 } from './stocks-format.js'
 import { snapTape, LIVE_PACE, CRAWL_PACE } from './stocks-tape.js'
 import {
@@ -89,6 +89,69 @@ const STATE_LABELS: Record<MarketState, string> = {
   closed: 'MARKET CLOSED',
   // Per I1: never claim "closed" for a state that was never measured.
   unknown: 'MARKET UNKNOWN',
+}
+
+/** The tile caption that marks a price as an extended-hours one. */
+const SESSION_LABELS: Record<'pre' | 'post', string> = { pre: 'PRE', post: 'AFTER' }
+/** The same, for the detail strip, which has the room to spell it out. */
+const SESSION_STRIP_LABELS: Record<'pre' | 'post', string> = { pre: 'PRE-MARKET', post: 'AFTER HOURS' }
+/** The hero's sizes when the session caption sits under it. Measured by
+ * rendering, 2026-12-04, with the hero at y 19 and the 9 px caption at y 36:
+ * the hero inks rows 19 to 33, the caption 35 to 43, and a rising spark's
+ * end dot reaches up to row 46. One row lower and the caption touches it. */
+const HERO_SIZES_WITH_LABEL = [17, 15, 13]
+
+/** A quote as the grid shows it, plus the session its numbers came from. */
+export type ShownQuote = Quote & { shownSession?: 'pre' | 'post' }
+
+/**
+ * The quote the grid shows for one symbol at this instant.
+ *
+ * While the market is in pre-market or after-hours AND the quote carries a
+ * trade from that same session, made today, the grid shows that trade: its
+ * price, its move against the last regular close, and its spark. Otherwise
+ * the grid shows the regular-session quote unchanged.
+ *
+ * ONE function decides this (lesson 21). The tile, the tape, the breadth
+ * key, the mascot, the buttons and the strip all read its result, so no two
+ * of them can disagree about which price a symbol is showing.
+ *
+ * The three conditions each close a route to a stale extended price:
+ * - the state must match, so Friday's after-hours trade is not shown as
+ *   live on Monday's pre-market;
+ * - the trade must be from today (Eastern), so a quote kept across an
+ *   outage does not replay yesterday's session;
+ * - the regular price must be known, so every press and tape check that
+ *   reads the raw quote still agrees with what the tile draws.
+ *
+ * `previousClose` becomes the regular close: it is the baseline the shown
+ * move is measured from, and the spark's dotted line must match the hero.
+ */
+export function shownQuote(quote: Quote, marketState: MarketState, nowMs: number): ShownQuote {
+  const ext = quote.ext
+  if (!ext || (marketState !== 'pre' && marketState !== 'post')) return quote
+  if (ext.session !== marketState) return quote
+  if (!isFiniteNumber(quote.price) || !isFiniteNumber(ext.price)) return quote
+  const day = easternDayKey(nowMs)
+  if (day === '' || easternDayKey(ext.asOf * 1000) !== day) return quote
+  return {
+    ...quote,
+    price: ext.price,
+    changePercent: ext.changePercent,
+    previousClose: quote.price,
+    spark: ext.spark,
+    asOf: ext.asOf,
+    shownSession: ext.session,
+  }
+}
+
+/** `shownQuote` over the whole watchlist. */
+export function shownQuotes(
+  quotes: ReadonlyMap<string, Quote>, marketState: MarketState, nowMs: number,
+): Map<string, ShownQuote> {
+  const out = new Map<string, ShownQuote>()
+  for (const [symbol, quote] of quotes) out.set(symbol, shownQuote(quote, marketState, nowMs))
+  return out
 }
 
 /** The states in which something is trading, so motion is honest. */
@@ -360,8 +423,8 @@ export class StocksPage implements Page {
     this.lastRenderMs = ms
 
     const quote = this.activeQuote(quotes)
-    if (quote) return this.detailFrame(this.selected!, quote, now, marketState)
-    return this.gridFrame(quotes, symbols, marketState, ms)
+    if (quote) return this.detailFrame(this.selected!, quote, now, marketState, ms)
+    return this.gridFrame(shownQuotes(quotes, marketState, ms), quotes, symbols, marketState, ms)
   }
 
   /** Gives every press recorded since the last render this render's clock,
@@ -387,8 +450,15 @@ export class StocksPage implements Page {
 
   // ---------------------------------------------------------------- grid
 
+  /**
+   * `quotes` is what the grid SHOWS (`shownQuotes`): the extended-hours
+   * trade where one applies. `regular` is the untouched regular-session
+   * data, for the two things that are about the day itself: the peek face's
+   * day range and the closing summary.
+   */
   private gridFrame(
-    quotes: Map<string, Quote>, symbols: readonly string[], marketState: MarketState, ms: number,
+    quotes: Map<string, ShownQuote>, regular: Map<string, Quote>, symbols: readonly string[],
+    marketState: MarketState, ms: number,
   ): DeckFrame {
     const watch = symbols.slice(0, 8).map((s) => quotes.get(s))
     const keys: KeySpec[] = []
@@ -397,7 +467,7 @@ export class StocksPage implements Page {
       if (role.kind === 'tile') {
         const at = this.peeks.get(role.symbol)
         keys.push(at !== undefined && ms >= at && ms - at < PEEK_MS
-          ? this.peekKey(role.symbol, quotes.get(role.symbol))
+          ? this.peekKey(role.symbol, regular.get(role.symbol))
           : this.tileKey(role.symbol, quotes.get(role.symbol), marketState, ms))
       } else if (role.kind === 'breadth') {
         keys.push(this.breadthKey(watch))
@@ -426,10 +496,10 @@ export class StocksPage implements Page {
       buttons = [pulse, pulse]
     }
 
-    return { keys, strip: this.gridStrip(quotes, symbols, marketState, ms), buttons }
+    return { keys, strip: this.gridStrip(quotes, regular, symbols, marketState, ms), buttons }
   }
 
-  private tileKey(symbol: string, quote: Quote | undefined, marketState: MarketState, ms: number): KeySpec {
+  private tileKey(symbol: string, quote: ShownQuote | undefined, marketState: MarketState, ms: number): KeySpec {
     const cp = quote?.changePercent ?? null
     const trend = trendOf(cp)
     const color = trendColor(trend)
@@ -442,6 +512,18 @@ export class StocksPage implements Page {
       lineAligns: ['left', 'right', 'center'],
       lineWeights: ['bold', undefined, 'bold'],
       lineColors: [theme.textDim, theme.textDim, color],
+    }
+    // An extended-hours price says so on its own tile. A symbol with no
+    // trade this session keeps its regular numbers and no caption, so the
+    // two never look alike.
+    const session = quote?.shownSession
+    if (session) {
+      key.lines!.push(SESSION_LABELS[session])
+      key.lineSizes = [11, 11, HERO_SIZES_WITH_LABEL, 9]
+      key.lineY = [6, 6, 19, 36]
+      key.lineAligns!.push('center')
+      key.lineWeights!.push('bold')
+      key.lineColors!.push(theme.textDim)
     }
     const wash = heatWash(cp, marketState)
     if (wash) key.bg = wash
@@ -597,7 +679,8 @@ export class StocksPage implements Page {
   }
 
   private gridStrip(
-    quotes: Map<string, Quote>, symbols: readonly string[], marketState: MarketState, ms: number,
+    quotes: Map<string, ShownQuote>, regular: Map<string, Quote>, symbols: readonly string[],
+    marketState: MarketState, ms: number,
   ): StripSpec {
     const bell = this.moments.bell
     if (bell && ms >= bell.atMs && ms - bell.atMs < BELL_BANNER_MS) {
@@ -631,7 +714,7 @@ export class StocksPage implements Page {
 
     const status = this.source.getStatus()
     const watch = symbols.slice(0, 8).map((s) => quotes.get(s))
-    const line1 = truncate(this.line1(quotes, symbols, watch, marketState, ms), STRIP_CHARS)
+    const line1 = truncate(this.line1(quotes, regular, symbols, watch, marketState, ms), STRIP_CHARS)
     const { up, down } = breadth(watch)
     const line2 = status === 'offline' ? 'offline' : `${up} up · ${down} down`
     const spec: StripSpec = { lines: [line1, truncate(line2, STRIP_CHARS)] }
@@ -647,20 +730,24 @@ export class StocksPage implements Page {
    * asked for, then the closing summary, then the rotating facts.
    */
   private line1(
-    quotes: Map<string, Quote>, symbols: readonly string[], watch: readonly (Quote | undefined)[],
-    marketState: MarketState, ms: number,
+    quotes: Map<string, ShownQuote>, regular: Map<string, Quote>, symbols: readonly string[],
+    watch: readonly (Quote | undefined)[], marketState: MarketState, ms: number,
   ): string {
     const lead = leaders(symbols, quotes)
     if (lead && this.leadersAtMs !== null && ms >= this.leadersAtMs && ms - this.leadersAtMs < LEADERS_MS) {
       return `▲ ${lead.best.symbol} ${formatSignedPct(lead.best.changePercent)}  ▼ ${lead.worst.symbol} ${formatSignedPct(lead.worst.changePercent)}`
     }
 
+    // The closing summary is about the DAY, so it reads the regular-session
+    // quotes. The state is already after-hours while it shows, and the shown
+    // quotes would report the minutes since the close instead.
+    const dayLead = leaders(symbols, regular)
     const closedAt = this.moments.closedAtMs
-    if (lead && closedAt !== null && ms >= closedAt && ms - closedAt < CLOSE_SUMMARY_MS) {
+    if (dayLead && closedAt !== null && ms >= closedAt && ms - closedAt < CLOSE_SUMMARY_MS) {
       // Alternates every 4 s: one line holds BEST or WORST at a readable size,
       // where both together would shrink to unreadable.
       const worst = Math.floor((ms - closedAt) / 4000) % 2 === 1
-      const q = worst ? lead.worst : lead.best
+      const q = worst ? dayLead.worst : dayLead.best
       return `CLOSED · ${worst ? 'WORST' : 'BEST'} ${q.symbol} ${formatSignedPct(q.changePercent)}`
     }
 
@@ -698,7 +785,9 @@ export class StocksPage implements Page {
    * The detail view for one symbol: the hero, the day range, the volume,
    * the 52-week range, one chart across three keys, and BACK.
    */
-  private detailFrame(symbol: string, quote: Quote, now: number, marketState: MarketState): DeckFrame {
+  private detailFrame(
+    symbol: string, quote: Quote, now: number, marketState: MarketState, ms: number,
+  ): DeckFrame {
     const trend = trendOf(quote.changePercent)
     const color = trendColor(trend)
     const dim = this.source.isSymbolStale(symbol) || quote.price === null
@@ -717,7 +806,7 @@ export class StocksPage implements Page {
     ]
 
     const lights = scaleRgb(color, MOOD_BY_STATE[marketState])
-    return { keys, strip: this.detailStrip(quote, marketState), buttons: [lights, lights] }
+    return { keys, strip: this.detailStrip(quote, marketState, ms), buttons: [lights, lights] }
   }
 
   private chartSeries(symbol: string, quote: Quote, now: number, color: Rgb): ChartSeries {
@@ -847,11 +936,22 @@ export class StocksPage implements Page {
   }
 
   /** Company name, then the market state and the last trade time. `right`
-   * carries `offline`, so a view left open across an outage says so (I4). */
-  private detailStrip(quote: Quote, marketState: MarketState): StripSpec {
+   * carries `offline`, so a view left open across an outage says so (I4).
+   *
+   * The eight keys of this view are all regular-session facts: the close,
+   * the day range, the volume. So an extended-hours trade goes on line 2,
+   * labelled, and never replaces the hero. `shownQuote` decides whether one
+   * applies, the same as on the grid. */
+  private detailStrip(quote: Quote, marketState: MarketState, ms: number): StripSpec {
     const line1 = truncate(quote.name, STRIP_CHARS)
     const asOf = quote.asOf > 0 ? formatEasternTime(quote.asOf * 1000) : '--'
-    const line2 = truncate(`${STATE_LABELS[marketState]} · ${asOf}`, STRIP_CHARS)
+    const shown = shownQuote(quote, marketState, ms)
+    const line2 = truncate(
+      shown.shownSession
+        ? `${SESSION_STRIP_LABELS[shown.shownSession]} ${formatPrice(shown.price)} ${formatSignedPct(shown.changePercent)}`
+        : `${STATE_LABELS[marketState]} · ${asOf}`,
+      STRIP_CHARS,
+    )
     const right = this.source.getStatus() === 'offline' ? 'offline' : undefined
     return { lines: [line1, line2], right }
   }

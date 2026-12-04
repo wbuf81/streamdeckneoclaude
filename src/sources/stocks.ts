@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events'
 import { log } from '../log.js'
+import { withTimeout } from '../net.js'
 import { DEFAULT_SYMBOLS } from '../config.js'
 import {
   deriveSessionState,
@@ -8,6 +9,7 @@ import {
   nextPollEdge,
   parsePeriod,
   type MarketBoundary,
+  type SessionWindow,
   type TradingPeriod,
 } from './stocks-session.js'
 
@@ -54,6 +56,39 @@ export interface Quote {
   week52Low: number | null
   /** Today's share volume. Absent renders as `--`, never `0`. */
   volume: number | null
+  /**
+   * The latest trade outside the regular session, or null when the response
+   * carried none. Absent reads the same as null. See `ExtendedQuote`.
+   */
+  ext?: ExtendedQuote | null
+}
+
+/**
+ * The latest pre-market or after-hours trade for one symbol.
+ *
+ * It is a fact about the RESPONSE, not about the clock: `session` names the
+ * window the newest bar fell in when the response was built. Whether to show
+ * it now is the reader's decision, made against the market state at that
+ * instant (`shownQuote` in `stocks-page.ts`). A response from after-hours
+ * keeps `session: 'post'` overnight, and the reader must not show it as live.
+ */
+export interface ExtendedQuote {
+  session: 'pre' | 'post'
+  price: number
+  /**
+   * The move against the last regular-session price, in percent. That is
+   * yesterday's close before the open and today's close after it, which is
+   * the convention every quote screen uses. Null when that price is unknown.
+   */
+  changePercent: number | null
+  /** Epoch seconds of the bar the price came from. */
+  asOf: number
+  /**
+   * The closes to draw for this session, oldest first: the pre-market bars
+   * before the open, or the regular session followed by the after-hours bars
+   * after the close.
+   */
+  spark: number[]
 }
 
 const BASE_URL = 'https://query1.finance.yahoo.com/v8/finance/chart'
@@ -92,8 +127,18 @@ export const YEARLY_REFRESH_SECONDS = 6 * 60 * 60
  */
 const YEARLY_COOLDOWN_SECONDS = 5 * 60
 
+/**
+ * `includePrePost=true` adds the pre-market and after-hours bars to the
+ * series. Measured live on 2026-12-04 at 12:57 PM EST (market OPEN), on ANT
+ * and MSFT, each fetched with and without the flag: every `meta` field is
+ * the same, the series grows from 46 points (from 9:30) to about 112 (from
+ * 4:00), and `meta.tradingPeriods` changes shape from `[[regular]]` to
+ * `{ pre: [[w]], regular: [[w]], post: [[w]] }`. NOT measured: the response
+ * in the pre or post state itself. `parseSeries` therefore classifies every
+ * bar by its own timestamp and assumes nothing about which bars arrive.
+ */
 function urlFor(symbol: string): string {
-  return `${BASE_URL}/${encodeURIComponent(symbol)}?range=1d&interval=5m`
+  return `${BASE_URL}/${encodeURIComponent(symbol)}?range=1d&interval=5m&includePrePost=true`
 }
 
 function urlForYearly(symbol: string): string {
@@ -135,6 +180,137 @@ function extractCloses(body: unknown): number[] {
   }
 }
 
+/** The session windows the SERIES covers, from `meta.tradingPeriods`. */
+interface SeriesWindows {
+  pre: SessionWindow[]
+  regular: SessionWindow[]
+  post: SessionWindow[]
+}
+
+/** Every `{ start, end }` window inside a nested array, however deep. */
+function collectWindows(v: unknown, out: SessionWindow[] = [], depth = 0): SessionWindow[] {
+  if (depth > 3) return out
+  if (Array.isArray(v)) {
+    for (const item of v) collectWindows(item, out, depth + 1)
+    return out
+  }
+  if (!v || typeof v !== 'object') return out
+  const start = (v as Record<string, unknown>).start
+  const end = (v as Record<string, unknown>).end
+  if (
+    typeof start === 'number' && typeof end === 'number'
+    && Number.isFinite(start) && Number.isFinite(end) && end >= start
+  ) {
+    out.push({ start, end })
+  }
+  return out
+}
+
+/**
+ * Reads `meta.tradingPeriods`: the windows of the day the series itself
+ * covers. This is NOT `currentTradingPeriod`, which describes the session
+ * around the present and may name a different day than the bars do (a
+ * weekend response still carries Friday's bars). Both measured shapes are
+ * accepted: the plain `[[regular]]` and the `includePrePost` object. Null
+ * when no regular window is usable, so the caller can refuse to classify.
+ */
+function extractSeriesWindows(meta: Record<string, unknown>): SeriesWindows | null {
+  const raw = meta.tradingPeriods
+  if (!raw || typeof raw !== 'object') return null
+  const windows: SeriesWindows = Array.isArray(raw)
+    ? { pre: [], regular: collectWindows(raw), post: [] }
+    : {
+        pre: collectWindows((raw as Record<string, unknown>).pre),
+        regular: collectWindows((raw as Record<string, unknown>).regular),
+        post: collectWindows((raw as Record<string, unknown>).post),
+      }
+  return windows.regular.length > 0 ? windows : null
+}
+
+interface ParsedSeries {
+  /** The regular session's closes, oldest first. */
+  spark: number[]
+  ext: { session: 'pre' | 'post'; price: number; asOf: number; spark: number[] } | null
+}
+
+/**
+ * Splits the intraday series into the regular session and the extended one.
+ *
+ * Each bar is classified by its OWN timestamp against the windows the same
+ * response reported. Nothing is inferred from the clock or from the order of
+ * the bars, so a response from any market state gives a correct answer:
+ *
+ * - bars in the after-hours window: the latest one is the extended quote,
+ *   and its spark is the regular session followed by those bars;
+ * - no such bar, bars in the pre-market window, and NO regular bar yet: the
+ *   latest pre-market bar is the extended quote;
+ * - otherwise there is no extended quote. During the regular session the
+ *   morning's pre-market bars are history, not a quote.
+ *
+ * When the bars cannot be classified — no timestamps, a length that does not
+ * match the closes, or no `tradingPeriods` — every close is returned as the
+ * spark and `ext` is null. That is the series as the upstream sent it, and
+ * no bar is labelled with a session nobody measured (lesson 18).
+ */
+function parseSeries(body: unknown, meta: Record<string, unknown>): ParsedSeries {
+  const unclassified = (): ParsedSeries => ({ spark: extractCloses(body), ext: null })
+  const windows = extractSeriesWindows(meta)
+  if (!windows) return unclassified()
+
+  let stamps: unknown
+  let closes: unknown
+  try {
+    const first = ((body as Record<string, unknown>).chart as Record<string, unknown>).result as unknown[]
+    const r0 = first[0] as Record<string, unknown>
+    stamps = r0.timestamp
+    closes = ((r0.indicators as Record<string, unknown>).quote as Record<string, unknown>[])[0]!.close
+  } catch {
+    return unclassified()
+  }
+  if (!Array.isArray(stamps) || !Array.isArray(closes) || stamps.length !== closes.length) {
+    return unclassified()
+  }
+
+  const inside = (ws: SessionWindow[], t: number, inclusiveEnd: boolean): boolean =>
+    ws.some((w) => t >= w.start && (inclusiveEnd ? t <= w.end : t < w.end))
+
+  const regular: number[] = []
+  const pre: number[] = []
+  const post: number[] = []
+  let lastPreAt = 0
+  let lastPostAt = 0
+  for (let i = 0; i < stamps.length; i++) {
+    const t: unknown = stamps[i]
+    const c: unknown = closes[i]
+    if (typeof t !== 'number' || !Number.isFinite(t)) continue
+    if (typeof c !== 'number' || !Number.isFinite(c)) continue
+    if (inside(windows.regular, t, false)) {
+      regular.push(c)
+    } else if (inside(windows.post, t, true)) {
+      // The last after-hours point can sit exactly on the window's end.
+      post.push(c)
+      lastPostAt = t
+    } else if (inside(windows.pre, t, false)) {
+      pre.push(c)
+      lastPreAt = t
+    }
+  }
+
+  if (post.length > 0) {
+    return {
+      spark: regular,
+      ext: { session: 'post', price: post[post.length - 1]!, asOf: lastPostAt, spark: [...regular, ...post] },
+    }
+  }
+  if (pre.length > 0 && regular.length === 0) {
+    return {
+      spark: regular,
+      ext: { session: 'pre', price: pre[pre.length - 1]!, asOf: lastPreAt, spark: pre },
+    }
+  }
+  return { spark: regular, ext: null }
+}
+
 /** Reads `meta.currentTradingPeriod` from the body. Returns null when absent. */
 function extractPeriod(body: unknown): unknown {
   const meta = extractMeta(body)
@@ -167,6 +343,7 @@ export function parseQuote(symbol: string, body: unknown): Quote | null {
   const resolvedSymbol =
     typeof meta.symbol === 'string' && meta.symbol ? meta.symbol : symbol
 
+  const series = parseSeries(body, meta)
   const price = numberOrNull(meta.regularMarketPrice)
   // Prefer previousClose; fall back to chartPreviousClose when absent.
   const previousClose =
@@ -182,7 +359,7 @@ export function parseQuote(symbol: string, body: unknown): Quote | null {
     price,
     previousClose,
     changePercent,
-    spark: extractCloses(body),
+    spark: series.spark,
     currency: typeof meta.currency === 'string' ? meta.currency : '',
     asOf: typeof meta.regularMarketTime === 'number' ? meta.regularMarketTime : 0,
     dayHigh: numberOrNull(meta.regularMarketDayHigh),
@@ -190,6 +367,15 @@ export function parseQuote(symbol: string, body: unknown): Quote | null {
     week52High: numberOrNull(meta.fiftyTwoWeekHigh),
     week52Low: numberOrNull(meta.fiftyTwoWeekLow),
     volume: numberOrNull(meta.regularMarketVolume),
+    ext: series.ext
+      ? {
+          ...series.ext,
+          // Against the last REGULAR price: yesterday's close before the
+          // open, today's close after it.
+          changePercent:
+            price !== null && price !== 0 ? ((series.ext.price - price) / price) * 100 : null,
+        }
+      : null,
   }
 }
 
@@ -270,9 +456,9 @@ interface YearlyEntry {
 /**
  * Reads daily price movement for a fixed list of tickers from Yahoo's public
  * chart endpoint. It polls only while the page is visible, at 60 seconds
- * while the market is open (or its state is unknown) and 15 minutes
- * otherwise, so a closed market and an unwatched page do not spend requests
- * for no reason. It also polls at each session edge the upstream reported,
+ * while anything trades (pre-market, the regular session, after-hours) or
+ * the state is unknown, and at 15 minutes while the market is closed, so a
+ * closed market and an unwatched page do not spend requests for no reason. It also polls at each session edge the upstream reported,
  * and at each candidate session start once those edges have all passed, so
  * prices refresh at the open and the close. The market state itself is
  * derived at read time and needs no poll to change.
@@ -319,12 +505,17 @@ export class StockSource extends EventEmitter {
    */
   private watchedSymbol: string | null = null
 
+  /** Always the deadline-wrapped fetch (`src/net.ts`). No call site can reach
+   * the network without it, because the unwrapped function is never kept. */
+  private fetchFn: FetchLike
+
   constructor(
     private readonly symbols: readonly string[] = DEFAULT_SYMBOLS,
-    private fetchFn: FetchLike = fetch as unknown as FetchLike,
+    fetchFn: FetchLike = fetch as unknown as FetchLike,
     private readonly now: () => number = () => Math.floor(Date.now() / 1000),
   ) {
     super()
+    this.fetchFn = withTimeout(fetchFn)
   }
 
   /**
@@ -344,7 +535,7 @@ export class StockSource extends EventEmitter {
 
   /** Test helper. Swaps the fetch implementation mid-test. */
   setFetchForTest(f: FetchLike): void {
-    this.fetchFn = f
+    this.fetchFn = withTimeout(f)
   }
 
   /**
@@ -366,7 +557,11 @@ export class StockSource extends EventEmitter {
   getQuotes(): Map<string, Quote> {
     const out = new Map<string, Quote>()
     for (const [symbol, quote] of this.quotes) {
-      out.set(symbol, { ...quote, spark: [...quote.spark] })
+      out.set(symbol, {
+        ...quote,
+        spark: [...quote.spark],
+        ext: quote.ext ? { ...quote.ext, spark: [...quote.ext.spark] } : null,
+      })
     }
     return out
   }
@@ -526,7 +721,10 @@ export class StockSource extends EventEmitter {
     // Never polled, or the wall clock moved backwards past the last poll.
     if (last === null || now < last) return now
     const state = this.getMarketState()
-    const fast = state === 'open' || state === 'unknown'
+    // Pre-market and after-hours trade too, and the board shows those
+    // prices, so they poll at the open rate. Only a measured `'closed'`
+    // earns the slow rate.
+    const fast = state !== 'closed'
       || inStartGrace(this.period, now, START_GRACE_SECONDS)
     const cadence = (fast ? POLL_OPEN_MS : POLL_CLOSED_MS) / 1000
     const edge = nextPollEdge(this.period, last)

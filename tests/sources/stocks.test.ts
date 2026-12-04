@@ -291,6 +291,16 @@ afterEach(() => {
  * reaches a due time. `vi.useFakeTimers()` mocks `Date.now`, and this clock
  * reads it.
  */
+/**
+ * Lets every already-resolved promise chain run. A fixed count of
+ * `await Promise.resolve()` lines pins the number of microtask hops inside
+ * the source, so any internal wrapper (the request deadline, for example)
+ * breaks the test without breaking the behaviour.
+ */
+async function flush(): Promise<void> {
+  for (let i = 0; i < 50; i++) await Promise.resolve()
+}
+
 function fakeClockAt(epochSeconds: number): () => number {
   vi.useFakeTimers()
   vi.setSystemTime(epochSeconds * 1000)
@@ -668,9 +678,7 @@ describe('StockSource stop() during an in-flight refresh', () => {
     const src = new StockSource(SYMS, fetchFn as never, () => NOW)
 
     src.setVisible(true) // Starts a refresh. It blocks on the unresolved fetch.
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
     expect(fetchFn).toHaveBeenCalledTimes(SYMS.length)
 
     await src.stop() // stop() runs while that refresh is still in flight.
@@ -678,9 +686,7 @@ describe('StockSource stop() during an in-flight refresh', () => {
     resolveFetch({ ok: true, status: 200, json: async () => ({}) })
     // Flush the now-resolved refresh's `.then(() => this.schedule())`.
     await vi.advanceTimersByTimeAsync(0)
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
 
     expect(vi.getTimerCount()).toBe(0)
   })
@@ -721,9 +727,7 @@ describe('StockSource yearly series (the detail chart\'s 52-week data)', () => {
     const src = new StockSource(SYMS, fetchFn as never, () => NOW)
 
     src.requestYearly('AAA')
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
 
     expect(fetchFn).toHaveBeenCalledTimes(1)
     const state = src.getYearlyState('AAA')
@@ -744,9 +748,7 @@ describe('StockSource yearly series (the detail chart\'s 52-week data)', () => {
     }))
     const src = new StockSource(SYMS, fetchFn as never, () => NOW)
     src.requestYearly('AAA')
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
 
     const state = src.getYearlyState('AAA')
     if (state.status !== 'ok') throw new Error('expected ok')
@@ -764,9 +766,7 @@ describe('StockSource yearly series (the detail chart\'s 52-week data)', () => {
     })
     const src = new StockSource(SYMS, fetchFn as never, () => NOW)
     src.requestYearly('AAA')
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
     expect(fetchFn).toHaveBeenCalledTimes(1)
   })
 
@@ -780,9 +780,7 @@ describe('StockSource yearly series (the detail chart\'s 52-week data)', () => {
     expect(src.getYearlyState('AAA')).toEqual({ status: 'loading' })
 
     resolveFetch({ ok: true, status: 200, json: async () => chartBody({}, { symbol: 'AAA' }) })
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
     expect(src.getYearlyState('AAA').status).toBe('ok')
   })
 
@@ -804,9 +802,7 @@ describe('StockSource yearly series (the detail chart\'s 52-week data)', () => {
     }))
     const src = new StockSource(SYMS, fetchFn as never, () => NOW)
     src.requestYearly('AAA')
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
     expect(fetchFn).toHaveBeenCalledTimes(1)
 
     src.requestYearly('AAA') // still fresh: no second network call
@@ -821,16 +817,12 @@ describe('StockSource yearly series (the detail chart\'s 52-week data)', () => {
     }))
     const src = new StockSource(SYMS, fetchFn as never, () => now)
     src.requestYearly('AAA')
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
     expect(fetchFn).toHaveBeenCalledTimes(1)
 
     now += 7 * 60 * 60 // past the 6-hour refresh interval
     src.requestYearly('AAA')
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
     expect(fetchFn).toHaveBeenCalledTimes(2)
   })
 
@@ -843,9 +835,7 @@ describe('StockSource yearly series (the detail chart\'s 52-week data)', () => {
     const src = new StockSource(SYMS, fetchFn as never, () => now)
 
     src.requestYearly('AAA')
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
     expect(fetchFn).toHaveBeenCalledTimes(1)
     expect(src.getYearlyState('AAA')).toEqual({ status: 'error' })
 
@@ -853,15 +843,12 @@ describe('StockSource yearly series (the detail chart\'s 52-week data)', () => {
     // tick while the symbol stays selected — the exact shape of the album-art
     // request storm. Time has not moved, so the cooldown must still be active.
     for (let i = 0; i < 5; i++) src.requestYearly('AAA')
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
     expect(fetchFn).toHaveBeenCalledTimes(1)
 
     now += 6 * 60 // past the 5-minute cooldown
     src.requestYearly('AAA')
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
     expect(fetchFn).toHaveBeenCalledTimes(2)
   })
 
@@ -887,17 +874,17 @@ describe('StockSource yearly series (the detail chart\'s 52-week data)', () => {
     setDefaultSink((line) => { lines.push(line) })
     try {
       src.requestYearly('AAA') // 1: network failure — logs.
-      await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
+      await flush()
 
       now += 6 * 60
       mode = 'http'
       src.requestYearly('AAA') // 2: HTTP failure — must not clear the network key incorrectly.
-      await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
+      await flush()
 
       now += 6 * 60
       mode = 'network2'
       src.requestYearly('AAA') // 3: network failure again — must log again.
-      await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
+      await flush()
 
       const networkLines = lines.filter((l) => l.includes('Yearly fetch for AAA failed:'))
       expect(networkLines).toHaveLength(2) // attempts 1 and 3, not swallowed by attempt 2.
@@ -942,17 +929,17 @@ describe('StockSource yearly series (the detail chart\'s 52-week data)', () => {
     setDefaultSink((line) => { lines.push(line) })
     try {
       src.requestYearly('AAA') // 1: JSON failure — logs.
-      await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
+      await flush()
 
       now += 6 * 60
       mode = 'short'
       src.requestYearly('AAA') // 2: parses, but too short a series.
-      await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
+      await flush()
 
       now += 6 * 60
       mode = 'json2'
       src.requestYearly('AAA') // 3: JSON failure again — must log again.
-      await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
+      await flush()
 
       const jsonLines = lines.filter((l) => l.includes('is not valid JSON'))
       expect(jsonLines).toHaveLength(2) // attempts 1 and 3, not swallowed by attempt 2.
@@ -973,18 +960,14 @@ describe('StockSource yearly series (the detail chart\'s 52-week data)', () => {
     const src = new StockSource(SYMS, fetchFn as never, () => now)
 
     src.requestYearly('AAA')
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
     const firstState = src.getYearlyState('AAA')
     expect(firstState.status).toBe('ok')
 
     now += 7 * 60 * 60 // stale enough to trigger a refetch
     fail = true
     src.requestYearly('AAA')
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
 
     // The failed refresh must not have blanked or errored the existing cache.
     expect(src.getYearlyState('AAA')).toEqual(firstState)
@@ -994,9 +977,7 @@ describe('StockSource yearly series (the detail chart\'s 52-week data)', () => {
     const fetchFn = vi.fn(async () => ({ ok: false, status: 404, json: async () => ({}) }))
     const src = new StockSource(SYMS, fetchFn as never, () => NOW)
     src.requestYearly('AAA')
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
     expect(src.getYearlyState('AAA')).toEqual({ status: 'error' })
   })
 
@@ -1008,9 +989,7 @@ describe('StockSource yearly series (the detail chart\'s 52-week data)', () => {
     const src = new StockSource(SYMS, fetchFn as never, () => NOW)
     src.requestYearly('AAA')
     src.requestYearly('BBB')
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
     expect(src.getYearlyState('AAA').status).toBe('ok')
     expect(src.getYearlyState('BBB').status).toBe('error')
   })
@@ -1030,9 +1009,7 @@ describe('StockSource yearly series (the detail chart\'s 52-week data)', () => {
     }))
     const src = new StockSource(SYMS, fetchFn as never, () => NOW)
     src.requestYearly('AAA')
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
     expect(src.getYearlyState('AAA')).toEqual({ status: 'error' })
   })
 
@@ -1044,9 +1021,7 @@ describe('StockSource yearly series (the detail chart\'s 52-week data)', () => {
     }))
     const src = new StockSource(SYMS, fetchFn as never, () => NOW)
     src.requestYearly('AAA')
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
     expect(src.getYearlyState('AAA').status).toBe('ok')
   })
 
@@ -1074,9 +1049,7 @@ describe('StockSource yearly series (the detail chart\'s 52-week data)', () => {
     }))
     const src = new StockSource(SYMS, fetchFn as never, () => NOW)
     src.requestYearly('AAA')
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
     const state = src.getYearlyState('AAA')
     expect(state.status).toBe('ok')
     if (state.status === 'ok') {
@@ -1103,9 +1076,7 @@ describe('StockSource yearly series (the detail chart\'s 52-week data)', () => {
     }))
     const src = new StockSource(SYMS, fetchFn as never, () => NOW)
     src.requestYearly('AAA')
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
     const state = src.getYearlyState('AAA')
     expect(state.status).toBe('ok')
     if (state.status === 'ok') expect(state.values).toHaveLength(43)
@@ -1128,9 +1099,7 @@ describe('StockSource.setWatchedSymbol (M1: keeps render() pure)', () => {
     }))
     const src = new StockSource(SYMS, fetchFn as never, () => NOW)
     src.setWatchedSymbol('AAA')
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
     expect(fetchFn).toHaveBeenCalledTimes(1)
     expect(src.getYearlyState('AAA').status).toBe('ok')
   })
@@ -1150,9 +1119,7 @@ describe('StockSource.setWatchedSymbol (M1: keeps render() pure)', () => {
     await vi.advanceTimersByTimeAsync(0)
 
     src.setWatchedSymbol('AAA')
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
     const yearlyCallsAfterWatch = fetchFn.mock.calls.filter((c) => String(c[0]).includes('range=1y')).length
     expect(yearlyCallsAfterWatch).toBe(1)
 
@@ -1164,9 +1131,7 @@ describe('StockSource.setWatchedSymbol (M1: keeps render() pure)', () => {
     // next intraday poll tick run.
     clock += YEARLY_REFRESH_SECONDS + 1
     await vi.advanceTimersByTimeAsync(60_000)
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
     expect(fetchFn.mock.calls.filter((c) => String(c[0]).includes('range=1y')).length).toBe(2)
 
     await src.stop()
@@ -1182,15 +1147,12 @@ describe('StockSource.setWatchedSymbol (M1: keeps render() pure)', () => {
     await vi.advanceTimersByTimeAsync(0)
 
     src.setWatchedSymbol('AAA')
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
     src.setWatchedSymbol(null)
 
     clock += YEARLY_REFRESH_SECONDS + 1
     await vi.advanceTimersByTimeAsync(60_000)
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
     expect(fetchFn.mock.calls.filter((c) => String(c[0]).includes('range=1y')).length).toBe(1)
 
     await src.stop()
